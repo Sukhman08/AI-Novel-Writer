@@ -1,14 +1,26 @@
-from typing import Optional, Dict, Any
+from typing import Optional
 from uuid import UUID
-from sqlalchemy.orm import Session
 import logging
 
-from src.novel_agent.database.models import Novel, Chapter, Page, Character, PlotThread, WorldState
-from src.novel_agent.database.repository import NovelRepository, CharacterRepository, PlotRepository, ChapterRepository, PageRepository
-from src.novel_agent.core.generators import StoryGenesisModule, NarrativeArchitectureModule, ProseGenerationModule
-from src.novel_agent.core.context import ContextManager
+from sqlalchemy.orm import Session
+
+from novel_agent.database.models import Novel, Chapter, Page, Character, PlotThread, WorldState
+from novel_agent.database.repository import (
+    NovelRepository,
+    CharacterRepository,
+    PlotRepository,
+    ChapterRepository,
+    PageRepository,
+)
+from novel_agent.core.generators import (
+    StoryGenesisModule,
+    NarrativeArchitectureModule,
+    ProseGenerationModule,
+)
+from novel_agent.core.context import ContextManager
 
 logger = logging.getLogger(__name__)
+
 
 class PipelineOrchestrator:
     def __init__(self, db: Session):
@@ -24,65 +36,81 @@ class PipelineOrchestrator:
         self.char_repo = CharacterRepository(db)
         self.plot_repo = PlotRepository(db)
 
-    def create_novel_concept(self, genre: str, rough_idea: str) -> Novel:
+    def create_novel_concept(
+        self,
+        genre: str,
+        rough_idea: str,
+        target_length: Optional[int] = None,
+    ) -> Novel:
         """
-        Phase 1: Generates story bible and saves to DB.
+        Phase 1: Generates a Story Bible and persists the novel, characters, and world state.
         """
         logger.info(f"Generating concept for genre: {genre}")
         data = self.genesis.create_story_bible(genre, rough_idea)
 
-        # Create Novel
+        raw_target = data.get("target_length")
+        resolved_target_length = (
+            target_length
+            if target_length is not None
+            else (int(raw_target) if raw_target else 80000)
+        )
+
         novel = Novel(
             title=data.get("title", "Untitled"),
             genre=genre,
-            target_length=80000, # Default
-            status="planning"
+            premise=data.get("premise"),
+            themes=data.get("themes"),
+            target_length=resolved_target_length,
+            status="planning",
         )
         self.novel_repo.create(novel)
 
-        # Create Characters
         for char_data in data.get("characters", []):
             char = Character(
                 novel_id=novel.id,
-                name=char_data.get("name"),
+                name=char_data.get("name", "Unnamed"),
                 role=char_data.get("role", "Support"),
                 profile=char_data.get("profile", {}),
-                development_arc={"goal": char_data.get("goal"), "conflict": char_data.get("conflict")}
+                development_arc={
+                    "goal": char_data.get("goal"),
+                    "conflict": char_data.get("conflict"),
+                },
             )
             self.char_repo.create(char)
 
-        # Create World Elements
         for world_data in data.get("world_elements", []):
             world = WorldState(
                 novel_id=novel.id,
                 element_type=world_data.get("type", "General"),
                 description=world_data.get("description", ""),
-                rules=world_data.get("rules", {})
+                rules=world_data.get("rules", {}),
             )
             self.db.add(world)
         self.db.commit()
+        self.db.refresh(novel)
 
         return novel
 
-    def generate_structure(self, novel_id: UUID):
+    def generate_structure(self, novel_id: UUID) -> None:
         """
-        Phase 2: Generates plot and chapter outline.
+        Phase 2: Generates plot threads and chapter outline.
         """
+        novel = self.novel_repo.get(novel_id)
+        if not novel:
+            raise ValueError(f"Novel not found: {novel_id}")
+
         logger.info(f"Generating structure for novel: {novel_id}")
         data = self.architecture.generate_outline(novel_id)
 
-        # Save Plot Threads
         for thread in data.get("plot_threads", []):
             pt = PlotThread(
                 novel_id=novel_id,
                 thread_type=thread.get("type", "Main"),
                 description=thread.get("description", ""),
-                status=thread.get("status", "Active")
+                status=thread.get("status", "Active"),
             )
             self.plot_repo.create(pt)
 
-        # Save Chapters
-        # Look up characters to map POV
         chars = {c.name: c.id for c in self.char_repo.get_by_novel(novel_id)}
 
         for ch_data in data.get("chapters", []):
@@ -92,37 +120,76 @@ class PipelineOrchestrator:
             chapter = Chapter(
                 novel_id=novel_id,
                 chapter_number=ch_data.get("number"),
-                title=ch_data.get("title"),
-                pov_character_id=pov_id
+                title=ch_data.get("title", "Untitled Chapter"),
+                summary=ch_data.get("summary"),
+                pov_character_id=pov_id,
             )
             self.chapter_repo.create(chapter)
 
-            # We might want to save the summary somewhere, currently Page model has summary
-            # We can create a placeholder Page 0 or just store it later.
-            # For now, we leave it.
+    def write_chapter(
+        self,
+        novel_id: UUID,
+        chapter_id: UUID,
+        scene_instruction: Optional[str] = None,
+    ) -> Page:
+        """
+        Phase 3: Writes one page (scene) for a chapter and updates summaries and word counts.
+        """
+        novel = self.novel_repo.get(novel_id)
+        if not novel:
+            raise ValueError(f"Novel not found: {novel_id}")
 
-    def write_chapter(self, novel_id: UUID, chapter_id: UUID) -> Page:
-        """
-        Phase 3: Writes content for a chapter.
-        This simple version writes one 'page' (scene) at a time.
-        """
+        chapter = self.chapter_repo.get(chapter_id)
+        if not chapter or chapter.novel_id != novel_id:
+            raise ValueError(f"Chapter not found for novel {novel_id}: {chapter_id}")
+
         logger.info(f"Writing chapter: {chapter_id}")
 
-        # Determine page number
         existing_pages = self.page_repo.get_by_chapter(chapter_id)
         page_num = len(existing_pages) + 1
 
-        content = self.prose.generate_scene(novel_id, chapter_id)
+        content = self.prose.generate_scene(
+            novel_id,
+            chapter_id,
+            scene_instruction=scene_instruction,
+        )
 
         page = Page(
             chapter_id=chapter_id,
             page_number=page_num,
             content=content,
-            word_count=len(content.split())
+            word_count=len(content.split()),
         )
         self.page_repo.create(page)
 
-        # Trigger summary generation immediately
-        self.context_manager.update_page_summary(page.id)
+        page_summary = self.context_manager.update_page_summary(page.id)
 
+        # Preserve prior chapter summary / outline context when updating chapter summary
+        if page_summary:
+            entry = f"Page {page.page_number}: {page_summary}"
+            if chapter.summary:
+                updated_summary = f"{chapter.summary}\n{entry}"
+            else:
+                updated_summary = entry
+        else:
+            updated_summary = chapter.summary
+
+        # Recalculate chapter word count from all persisted pages
+        all_chapter_pages = self.page_repo.get_by_chapter(chapter_id)
+        chapter_word_count = sum(p.word_count for p in all_chapter_pages)
+        self.chapter_repo.update(
+            chapter_id,
+            word_count=chapter_word_count,
+            summary=updated_summary,
+        )
+
+        # Recalculate novel total word count across all chapters
+        all_chapters = self.chapter_repo.get_by_novel(novel_id)
+        novel_word_count = sum(ch.word_count for ch in all_chapters)
+        novel_updates = {"current_word_count": novel_word_count}
+        if novel.status == "planning":
+            novel_updates["status"] = "drafting"
+        self.novel_repo.update(novel_id, **novel_updates)
+
+        self.db.refresh(page)
         return page

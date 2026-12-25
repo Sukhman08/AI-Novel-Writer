@@ -1,16 +1,16 @@
-from typing import List, Dict, Any, Optional
+from typing import Dict, Any, Optional
 from uuid import UUID
 import logging
-from sqlalchemy.orm import Session
-import json
 
-from src.novel_agent.database.models import Novel, Chapter, Page, Character, PlotThread, WorldState
-from src.novel_agent.database.repository import NovelRepository, CharacterRepository, PlotRepository
-from src.novel_agent.llm.service import llm_service
-from src.novel_agent.utils.parsing import extract_json
-from src.novel_agent.core.context import ContextManager
+from sqlalchemy.orm import Session
+
+from novel_agent.database.models import Chapter
+from novel_agent.llm.service import llm_service
+from novel_agent.utils.parsing import extract_json
+from novel_agent.core.context import ContextManager
 
 logger = logging.getLogger(__name__)
+
 
 class StoryGenesisModule:
     def __init__(self, db: Session):
@@ -19,7 +19,7 @@ class StoryGenesisModule:
 
     def create_story_bible(self, genre: str, rough_idea: str = "") -> Dict[str, Any]:
         """
-        Generates the initial story bible: Title, Premise, Characters, World.
+        Generates the initial story bible: Title, Premise, Themes, Characters, World.
         """
         prompt = f"""
         You are a best-selling author and editor. Create a comprehensive Story Bible for a new novel.
@@ -32,6 +32,7 @@ class StoryGenesisModule:
             "title": "Novel Title",
             "premise": "A detailed 1-paragraph premise...",
             "themes": ["Theme 1", "Theme 2"],
+            "target_length": 80000,
             "characters": [
                 {{
                     "name": "Name",
@@ -52,11 +53,11 @@ class StoryGenesisModule:
         """
         response = self.llm.generate_text(prompt, temperature=0.8)
         try:
-            data = extract_json(response.content)
-            return data
+            return extract_json(response.content)
         except Exception as e:
             logger.error(f"Failed to parse Story Genesis: {e}")
             raise
+
 
 class NarrativeArchitectureModule:
     def __init__(self, db: Session):
@@ -64,9 +65,9 @@ class NarrativeArchitectureModule:
         self.llm = llm_service.get_provider("story_planning")
         self.context_manager = ContextManager(db)
 
-    def generate_outline(self, novel_id: UUID) -> List[Dict[str, Any]]:
+    def generate_outline(self, novel_id: UUID) -> Dict[str, Any]:
         """
-        Generates a chapter-by-chapter outline.
+        Generates a plot and chapter-by-chapter outline.
         """
         context = self.context_manager.assemble_context(novel_id)
 
@@ -94,11 +95,11 @@ class NarrativeArchitectureModule:
         """
         response = self.llm.generate_text(prompt, temperature=0.7)
         try:
-            data = extract_json(response.content)
-            return data
+            return extract_json(response.content)
         except Exception as e:
             logger.error(f"Failed to parse Outline: {e}")
             raise
+
 
 class ProseGenerationModule:
     def __init__(self, db: Session):
@@ -112,12 +113,13 @@ class ProseGenerationModule:
         """
         context = self.context_manager.assemble_context(novel_id, current_chapter_id=chapter_id)
 
-        # Get chapter info for specific guidance
         chapter = self.db.get(Chapter, chapter_id)
-        chapter_guidance = f"Chapter {chapter.chapter_number}: {chapter.title}"
+        if not chapter:
+            raise ValueError(f"Chapter not found: {chapter_id}")
 
-        # In a real pipeline, we'd have scene-specific breakdowns. Here we use the chapter title/summary implicit in context
-        # or explicit instruction.
+        chapter_guidance = f"Chapter {chapter.chapter_number}: {chapter.title}"
+        if chapter.summary:
+            chapter_guidance += f"\nChapter Summary: {chapter.summary}"
 
         prompt = f"""
         Write the next scene for the novel.
