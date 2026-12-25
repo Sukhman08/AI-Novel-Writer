@@ -163,3 +163,7 @@ tests/                          Pytest suite (pipeline, providers, API, CLI)
 - `GeminiProvider` uses the existing `google-generativeai` package. If you need a newer SDK or specific model version, swap the model string via `.env` or adapt `src/novel_agent/llm/provider.py`.
 - Quality assessment and dialogue task slots are wired into config and provider resolution, though dedicated pipeline passes for them haven't been built yet.
 - Token counts for OpenAI and mock providers use a simple character-based estimate rather than a model-specific tokenizer.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
